@@ -20,7 +20,16 @@ export interface AccessTokenPayload {
   expiresAt: number;
 }
 
-export type OAuthPayload = AuthorizationCodePayload | AccessTokenPayload;
+export interface RefreshTokenPayload {
+  type: "refresh_token";
+  gw2Key: string;
+  clientId: string;
+  resource: string;
+  scope: string;
+  expiresAt: number;
+}
+
+export type OAuthPayload = AuthorizationCodePayload | AccessTokenPayload | RefreshTokenPayload;
 
 function encryptionKey(): Buffer {
   const secret = process.env.OAUTH_SECRET?.trim();
@@ -61,7 +70,7 @@ export function openToken(token: string): OAuthPayload {
       decipher.final(),
     ]).toString("utf8");
     const payload = JSON.parse(plaintext) as OAuthPayload;
-    if (!payload || (payload.type !== "authorization_code" && payload.type !== "access_token")) {
+    if (!payload || !["authorization_code", "access_token", "refresh_token"].includes(payload.type)) {
       throw new Error("Invalid token payload");
     }
     if (!Number.isFinite(payload.expiresAt) || payload.expiresAt <= Date.now()) {
