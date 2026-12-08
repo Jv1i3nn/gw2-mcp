@@ -5,7 +5,7 @@ import { openToken, sealToken, verifyPkce, type AuthorizationCodePayload } from 
 
 const SCOPE = "gw2:read";
 const CODE_LIFETIME_MS = 5 * 60_000;
-const ACCESS_TOKEN_LIFETIME_MS = 7 * 24 * 60 * 60_000;
+const ACCESS_TOKEN_LIFETIME_MS = 30 * 24 * 60 * 60_000;
 
 export function protectedResourceMetadata(origin: string) {
   return {
