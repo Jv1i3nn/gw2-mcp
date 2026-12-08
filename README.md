@@ -76,8 +76,10 @@ Le projet ne lit aucun fichier de clé local et n’utilise aucune clé GW2 part
 1. Le client MCP découvre les endpoints OAuth via `/.well-known/oauth-protected-resource` et `/.well-known/oauth-authorization-server`.
 2. L’utilisateur est redirigé vers `/oauth/authorize` et saisit sa clé API Guild Wars 2.
 3. Le serveur vérifie la validité de la clé auprès de `https://api.guildwars2.com/v2/tokeninfo`.
-4. La clé est chiffrée (AES-256-GCM) dans un code d’autorisation temporaire (5 minutes), échangé ensuite sur `/oauth/token` via PKCE `S256` contre un jeton d’accès (valable 30 jours).
+4. La clé est chiffrée (AES-256-GCM) dans un code d’autorisation temporaire (5 minutes), échangé ensuite sur `/oauth/token` via PKCE `S256`. L’échange émet un jeton d’accès de 30 jours pour les clients publics et d’une heure pour ChatGPT lorsqu’il authentifie la requête avec `private_key_jwt`.
 5. À chaque requête sur `/mcp`, le serveur déchiffre le jeton reçu pour interroger l’API GW2 au nom de l’utilisateur.
+
+Après une nouvelle connexion avec les métadonnées client ChatGPT (CIMD) et l’authentification signée, ChatGPT reçoit aussi un jeton de renouvellement distinct. Il le présente à `/oauth/token` avec `grant_type=refresh_token` et une assertion signée pour obtenir un nouveau jeton d’accès. Le jeton de renouvellement contient la clé GW2 chiffrée, l’identifiant du client, la ressource et la portée. L’autorisation expire 30 jours après la connexion initiale. Le serveur vérifie la signature avec les clés publiques officielles de ChatGPT et conserve son fonctionnement sans base de données.
 
 > **Note sur le mode stateless** : l’absence de base de données implique qu’un code d’autorisation n’est pas marqué comme consommé côté serveur. La vérification PKCE `S256`, la liaison au `client_id` / `redirect_uri` et la durée de vie de 5 minutes protègent l’échange ; une garantie stricte d’usage unique nécessiterait un stockage partagé (Redis / KV).
 

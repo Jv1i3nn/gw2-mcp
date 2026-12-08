@@ -20,7 +20,8 @@ test("OAuth metadata binds tokens to the MCP resource and advertises PKCE + regi
   assert.equal(authorization.issuer, origin);
   assert.equal(authorization.registration_endpoint, `${origin}/oauth/register`);
   assert.deepEqual(authorization.code_challenge_methods_supported, ["S256"]);
-  assert.deepEqual(authorization.token_endpoint_auth_methods_supported, ["none"]);
+  assert.deepEqual(authorization.token_endpoint_auth_methods_supported, ["none", "private_key_jwt"]);
+  assert.deepEqual(authorization.grant_types_supported, ["authorization_code", "refresh_token"]);
   assert.equal(authorization.client_id_metadata_document_supported, true);
 });
 

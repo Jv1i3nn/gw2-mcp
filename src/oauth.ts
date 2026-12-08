@@ -1,11 +1,16 @@
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 import { readForm, readJson, redirect, requestOrigin, requestUrl, sendHtml, sendJson, type VercelRequest } from "./http.js";
 import { openToken, sealToken, verifyPkce, type AuthorizationCodePayload } from "./oauth-token.js";
 
 const SCOPE = "gw2:read";
 const CODE_LIFETIME_MS = 5 * 60_000;
-const ACCESS_TOKEN_LIFETIME_MS = 30 * 24 * 60 * 60_000;
+const SESSION_LIFETIME_MS = 30 * 24 * 60 * 60_000;
+const RENEWABLE_ACCESS_TOKEN_LIFETIME_MS = 60 * 60_000;
+const JWT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+const CHATGPT_CLIENT_ID = /^https:\/\/chatgpt\.com\/oauth(?:\/[A-Za-z0-9_-]+)?\/client\.json$/;
+const chatGptKeys = createRemoteJWKSet(new URL("https://chatgpt.com/oauth/jwks.json"));
 
 export function protectedResourceMetadata(origin: string) {
   return {
@@ -25,9 +30,10 @@ export function authorizationServerMetadata(origin: string) {
     registration_endpoint: `${origin}/oauth/register`,
     client_id_metadata_document_supported: true,
     response_types_supported: ["code"],
-    grant_types_supported: ["authorization_code"],
+    grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
-    token_endpoint_auth_methods_supported: ["none"],
+    token_endpoint_auth_methods_supported: ["none", "private_key_jwt"],
+    token_endpoint_auth_signing_alg_values_supported: ["RS256"],
     scopes_supported: [SCOPE],
     authorization_response_iss_parameter_supported: true,
   };
@@ -111,34 +117,99 @@ export async function handleToken(request: VercelRequest, response: ServerRespon
 
   try {
     const form = await readForm(request);
-    if (form.get("grant_type") !== "authorization_code") throw new OAuthError("unsupported_grant_type", "Unsupported grant type");
-    const rawCode = required(form, "code");
-    const verifier = required(form, "code_verifier");
-    const clientId = required(form, "client_id");
-    const redirectUri = required(form, "redirect_uri");
-    const resource = required(form, "resource");
-    const payload = openToken(rawCode);
-    if (payload.type !== "authorization_code") throw new OAuthError("invalid_grant", "Invalid authorization code");
-    validateCodeExchange(payload, { clientId, redirectUri, resource, verifier });
+    const grantType = form.get("grant_type");
+    if (grantType === "refresh_token") {
+      const payload = openToken(required(form, "refresh_token"));
+      const origin = requestOrigin(request);
+      if (payload.type !== "refresh_token" || payload.resource !== `${origin}/mcp`) {
+        throw new OAuthError("invalid_grant", "Invalid refresh token for this resource");
+      }
+      if (form.has("resource") && form.get("resource") !== payload.resource) {
+        throw new OAuthError("invalid_target", "Invalid refresh resource");
+      }
+      if (form.has("scope") && form.get("scope") !== payload.scope) {
+        throw new OAuthError("invalid_scope", "Invalid refresh scope");
+      }
+      await verifyChatGptClient(form, payload.clientId, origin);
+      sendJson(response, 200, issueAccessToken(payload, RENEWABLE_ACCESS_TOKEN_LIFETIME_MS, payload.expiresAt));
+      return;
+    }
 
-    const now = Date.now();
-    const accessToken = sealToken({
-      type: "access_token",
+    if (grantType !== "authorization_code") throw new OAuthError("unsupported_grant_type", "Unsupported grant type");
+    const payload = openToken(required(form, "code"));
+    if (payload.type !== "authorization_code") throw new OAuthError("invalid_grant", "Invalid authorization code");
+    const signed = form.has("client_assertion") || form.has("client_assertion_type");
+    validateCodeExchange(payload, {
+      clientId: signed && !form.has("client_id") ? payload.clientId : required(form, "client_id"),
+      redirectUri: required(form, "redirect_uri"),
+      resource: required(form, "resource"),
+      verifier: required(form, "code_verifier"),
+    });
+    if (!signed) {
+      sendJson(response, 200, issueAccessToken(payload, SESSION_LIFETIME_MS));
+      return;
+    }
+
+    const origin = requestOrigin(request);
+    if (payload.resource !== `${origin}/mcp`) throw new OAuthError("invalid_target", "Invalid authorization resource");
+    await verifyChatGptClient(form, payload.clientId, origin);
+    const refreshToken = sealToken({
+      type: "refresh_token",
+      clientId: payload.clientId,
       gw2Key: payload.gw2Key,
-      audience: payload.resource,
+      resource: payload.resource,
       scope: payload.scope,
-      issuedAt: now,
-      expiresAt: now + ACCESS_TOKEN_LIFETIME_MS,
+      expiresAt: Date.now() + SESSION_LIFETIME_MS,
     });
     sendJson(response, 200, {
-      access_token: accessToken,
-      token_type: "Bearer",
-      expires_in: Math.floor(ACCESS_TOKEN_LIFETIME_MS / 1000),
-      scope: payload.scope,
+      ...issueAccessToken(payload, RENEWABLE_ACCESS_TOKEN_LIFETIME_MS),
+      refresh_token: refreshToken,
     });
   } catch (error) {
-    const oauthError = error instanceof OAuthError ? error : new OAuthError("invalid_grant", "Invalid or expired authorization code");
+    const oauthError = error instanceof OAuthError ? error : new OAuthError("invalid_grant", "Invalid or expired OAuth grant");
     sendJson(response, oauthError.status, { error: oauthError.code, error_description: oauthError.description });
+  }
+}
+
+function issueAccessToken(
+  grant: Pick<AuthorizationCodePayload, "gw2Key" | "resource" | "scope">,
+  lifetimeMs: number,
+  refreshExpiresAt = Number.POSITIVE_INFINITY,
+) {
+  const now = Date.now();
+  const expiresAt = Math.min(now + lifetimeMs, refreshExpiresAt);
+  if (expiresAt <= now) throw new OAuthError("invalid_grant", "Refresh token expired");
+  return {
+    access_token: sealToken({
+      type: "access_token",
+      gw2Key: grant.gw2Key,
+      audience: grant.resource,
+      scope: grant.scope,
+      issuedAt: now,
+      expiresAt,
+    }),
+    token_type: "Bearer",
+    expires_in: Math.floor((expiresAt - now) / 1000),
+    scope: grant.scope,
+  };
+}
+
+async function verifyChatGptClient(form: URLSearchParams, clientId: string, origin: string): Promise<void> {
+  const assertion = form.get("client_assertion");
+  if (!CHATGPT_CLIENT_ID.test(clientId) || !assertion || form.get("client_assertion_type") !== JWT_ASSERTION_TYPE
+      || (form.has("client_id") && form.get("client_id")?.trim() !== clientId)) {
+    throw new OAuthError("invalid_client", "A signed ChatGPT client assertion is required", 401);
+  }
+  try {
+    await jwtVerify(assertion, chatGptKeys, {
+      issuer: clientId,
+      subject: clientId,
+      audience: [origin, `${origin}/oauth/token`],
+      algorithms: ["RS256"],
+      requiredClaims: ["exp"],
+    });
+  } catch {
+    throw new OAuthError("invalid_client", "Invalid ChatGPT client assertion", 401);
   }
 }
 
