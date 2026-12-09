@@ -35,8 +35,7 @@ test("ChatGPT can renew one-hour access within a fixed 30-day authorization", as
   }
 
   const startedAt = Date.now();
-  let now = startedAt;
-  t.mock.method(Date, "now", () => now);
+  t.mock.timers.enable({ apis: ["Date"], now: startedAt });
   const { publicKey, privateKey } = await generateKeyPair("RS256", { extractable: true });
   const jwk = { ...await exportJWK(publicKey), kid: "chatgpt-test", alg: "RS256" };
   t.mock.method(globalThis, "fetch", async (url: string) => {
@@ -52,7 +51,7 @@ test("ChatGPT can renew one-hour access within a fixed 30-day authorization", as
         .setIssuer(clientId)
         .setSubject(clientId)
         .setAudience(audience)
-        .setExpirationTime(Math.floor(startedAt / 1000) + 60)
+        .setExpirationTime(Math.floor(Date.now() / 1000) + 60)
         .sign(privateKey),
     };
   }
@@ -70,7 +69,7 @@ test("ChatGPT can renew one-hour access within a fixed 30-day authorization", as
         codeChallenge: createHash("sha256").update(verifier).digest("base64url"),
         gw2Key: "gw2-test-key",
         scope: "gw2:read",
-        expiresAt: now + 5 * 60_000,
+        expiresAt: Date.now() + 5 * 60_000,
       }),
       code_verifier: verifier,
       redirect_uri: redirect,
@@ -101,17 +100,21 @@ test("ChatGPT can renew one-hour access within a fixed 30-day authorization", as
   assert.equal((await postToken({ ...signedRenewal, resource: "https://other.example/mcp" })).body.error, "invalid_target");
   assert.equal((await postToken({ ...signedRenewal, refresh_token: access })).body.error, "invalid_grant");
 
-  now += hour;
+  t.mock.timers.setTime(startedAt + hour);
   assert.throws(() => openToken(access), /Token expired/);
-  const renewed = await postToken(signedRenewal);
+  const expiredAssertion = await postToken(signedRenewal);
+  assert.equal(expiredAssertion.status, 401);
+  assert.equal(expiredAssertion.body.error, "invalid_client");
+  const renewed = await postToken({ ...renewal, ...await signedRequest() });
   assert.equal(renewed.status, 200);
   assert.equal(renewed.body.expires_in, hour / 1000);
   assert.ok(renewed.body.access_token);
   assert.equal(resolveAccessToken(renewed.body.access_token, resource), "gw2-test-key");
   assert.equal(renewed.body.refresh_token, undefined);
 
-  now = startedAt + month - 30_000;
-  assert.equal((await postToken(signedRenewal)).body.expires_in, 30);
-  now += 30_000;
-  assert.equal((await postToken(signedRenewal)).body.error, "invalid_grant");
+  t.mock.timers.setTime(startedAt + month - 30_000);
+  const lastRenewal = { ...renewal, ...await signedRequest() };
+  assert.equal((await postToken(lastRenewal)).body.expires_in, 30);
+  t.mock.timers.setTime(startedAt + month);
+  assert.equal((await postToken(lastRenewal)).body.error, "invalid_grant");
 });
