@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import { z } from "zod";
 import { readForm, readJson, redirect, requestOrigin, requestUrl, sendHtml, sendJson, type VercelRequest } from "./http.js";
 import { openToken, sealToken, verifyPkce, type AuthorizationCodePayload } from "./oauth-token.js";
 
@@ -11,6 +12,10 @@ const RENEWABLE_ACCESS_TOKEN_LIFETIME_MS = 60 * 60_000;
 const JWT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 const CHATGPT_CLIENT_ID = /^https:\/\/chatgpt\.com\/oauth(?:\/[A-Za-z0-9_-]+)?\/client\.json$/;
 const chatGptKeys = createRemoteJWKSet(new URL("https://chatgpt.com/oauth/jwks.json"));
+const chatGptClientMetadata = z.object({
+  client_id: z.string(),
+  redirect_uris: z.array(z.string()).nonempty(),
+});
 
 export function protectedResourceMetadata(origin: string) {
   return {
@@ -74,7 +79,7 @@ export async function handleAuthorize(request: VercelRequest, response: ServerRe
   const origin = requestOrigin(request);
 
   try {
-    const oauth = validateAuthorizationRequest(parameters, origin);
+    const oauth = await validateAuthorizationRequest(parameters, origin);
     if (request.method === "GET") {
       sendHtml(response, 200, authorizationPage(oauth));
       return;
@@ -221,7 +226,7 @@ export function resolveAccessToken(rawToken: string, expectedAudience: string): 
   return payload.gw2Key;
 }
 
-function validateAuthorizationRequest(parameters: URLSearchParams, origin: string) {
+async function validateAuthorizationRequest(parameters: URLSearchParams, origin: string) {
   if (parameters.get("response_type") !== "code") throw new OAuthError("unsupported_response_type", "Seul le flux Authorization Code est accepté.");
   const clientId = required(parameters, "client_id");
   const redirectUri = required(parameters, "redirect_uri");
@@ -235,7 +240,22 @@ function validateAuthorizationRequest(parameters: URLSearchParams, origin: strin
   if (resource !== `${origin}/mcp`) throw new OAuthError("invalid_target", "Ressource MCP invalide.");
   const requestedScope = parameters.get("scope")?.trim() || SCOPE;
   if (requestedScope !== SCOPE) throw new OAuthError("invalid_scope", `Seule la portée ${SCOPE} est acceptée.`);
+  if (CHATGPT_CLIENT_ID.test(clientId)) await validateChatGptRedirect(clientId, redirectUri);
   return { clientId, redirectUri, codeChallenge, state, resource, scope: SCOPE };
+}
+
+async function validateChatGptRedirect(clientId: string, redirectUri: string): Promise<void> {
+  let document: unknown;
+  try {
+    const response = await fetch(clientId, { redirect: "error", signal: AbortSignal.timeout(5_000) });
+    if (response.ok) document = await response.json();
+  } catch {
+    throw new OAuthError("temporarily_unavailable", "Les métadonnées OAuth de ChatGPT sont indisponibles.", 503);
+  }
+  const parsed = chatGptClientMetadata.safeParse(document);
+  if (!parsed.success || parsed.data.client_id !== clientId || !parsed.data.redirect_uris.includes(redirectUri)) {
+    throw new OAuthError("invalid_request", "URI de redirection non déclarée par ce client ChatGPT.", 403);
+  }
 }
 
 function validateCodeExchange(
@@ -284,7 +304,7 @@ function required(parameters: URLSearchParams, name: string): string {
   return value;
 }
 
-function authorizationPage(oauth: ReturnType<typeof validateAuthorizationRequest>): string {
+function authorizationPage(oauth: Awaited<ReturnType<typeof validateAuthorizationRequest>>): string {
   const targetOrigin = new URL(oauth.redirectUri).origin;
   const hidden = Object.entries({
     response_type: "code", client_id: oauth.clientId, redirect_uri: oauth.redirectUri,

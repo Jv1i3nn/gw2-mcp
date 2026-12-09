@@ -4,6 +4,7 @@ import test from "node:test";
 import { requestOrigin, type VercelRequest } from "../src/http.js";
 import {
   authorizationServerMetadata,
+  handleAuthorize,
   handleRegister,
   isAllowedRedirectUri,
   isValidClientId,
@@ -49,6 +50,51 @@ test("OAuth client validation accepts standard MCP clients (Claude, ChatGPT, loo
     () => requestOrigin({ headers: { host: 'evil.com", error="pwned' } } as unknown as IncomingMessage),
     /Invalid or missing request host/,
   );
+});
+
+test("ChatGPT authorization requires the exact redirect declared for its client ID", async (t) => {
+  const stableClient = "https://chatgpt.com/oauth/client.json";
+  const stableRedirect = "https://chatgpt.com/connector_platform_oauth_redirect";
+  const dedicatedClient = "https://chatgpt.com/oauth/callback_123/client.json";
+  const dedicatedRedirect = "https://chatgpt.com/connector/oauth/callback_123";
+  const invalidClient = "https://chatgpt.com/oauth/other/client.json";
+  const metadata = new Map([
+    [stableClient, { client_id: stableClient, redirect_uris: [stableRedirect] }],
+    [dedicatedClient, { client_id: dedicatedClient, redirect_uris: [dedicatedRedirect] }],
+    [invalidClient, { client_id: stableClient, redirect_uris: [stableRedirect] }],
+  ]);
+  t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+    assert.equal(options.redirect, "error");
+    assert.ok(metadata.has(url), `Unexpected metadata request: ${url}`);
+    return Response.json(metadata.get(url));
+  });
+
+  async function authorize(clientId: string, redirectUri: string, method = "GET") {
+    const form = {
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_challenge: "a".repeat(43),
+      code_challenge_method: "S256",
+      resource: "https://gw2-mcp.vercel.app/mcp",
+      state: "test-state",
+    };
+    const request = {
+      method,
+      headers: { host: "gw2-mcp.vercel.app" },
+      url: `\/oauth/authorize?${new URLSearchParams(form)}`,
+      body: form,
+    } as unknown as VercelRequest;
+    const response = { statusCode: 0, setHeader() {}, end() {} };
+    await handleAuthorize(request, response as unknown as ServerResponse);
+    return response.statusCode;
+  }
+
+  assert.equal(await authorize(stableClient, stableRedirect), 200);
+  assert.equal(await authorize(dedicatedClient, dedicatedRedirect), 200);
+  assert.equal(await authorize(dedicatedClient, stableRedirect), 403);
+  assert.equal(await authorize(stableClient, dedicatedRedirect, "POST"), 403);
+  assert.equal(await authorize(invalidClient, stableRedirect), 403);
 });
 
 test("RFC 7591 dynamic client registration issues a stateless client_id", async () => {
